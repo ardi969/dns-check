@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+# dns-check — compare DNS answers for a domain across several resolvers.
+#
+# Asks the system resolver plus public resolvers (Cloudflare 1.1.1.1 and
+# Google 8.8.8.8 by default) for the same record and highlights any
+# resolver whose answer set differs from the majority. TTL differences are
+# ignored on purpose: only the answer values (and the response status)
+# are compared. Read-only; uses `dig`.
+#
+# Exit codes: 0 = all resolvers agree, 1 = mismatch or partial failure,
+#             2 = usage error / dig missing / every query failed.
+
+set -uo pipefail
+
+VERSION="1.0.0"
+PROG="$(basename "$0")"
+
+TYPE="A"
+TIMEOUT=5
+JSON=0
+QUIET=0
+COLOR_MODE="auto"
+INPUT_FILE=""
+NO_SYSTEM=0
+declare -a DOMAINS=()
+declare -a CUSTOM_RESOLVERS=()
+
+# Result records, parallel arrays.
+declare -a R_DOMAIN=() R_RESOLVER=() R_LABEL=() R_STATUS=() R_ANSWERS=() R_TIME=() R_ERROR=()
+US=$'\x1e'   # unit separator: joins answers inside one record
+
+usage() {
+    cat <<EOF
+Usage: $PROG [options] DOMAIN [DOMAIN...]
+
+Compare DNS answers across resolvers and highlight disagreements.
+Default resolvers: system resolver, 1.1.1.1 (Cloudflare), 8.8.8.8 (Google).
+
+Options:
+  -t, --type TYPE       Record type: A (default), AAAA, CNAME, MX, TXT,
+                        NS, SOA, PTR, SRV, CAA, ...
+  -r, --resolver SPEC   Resolver to query instead of the default public
+                        ones; repeatable, comma-separated allowed.
+                        SPEC is an IP/hostname, or label=IP (e.g.
+                        quad9=9.9.9.9). The system resolver is still
+                        included unless --no-system is given.
+      --no-system       Do not query the system resolver.
+      --timeout SEC     Per-query timeout in seconds (default 5).
+      --json            Output JSON (always an array).
+  -q, --quiet           Only print domains where resolvers disagree.
+      --color           Force colors.
+      --no-color        Disable colors (NO_COLOR is also honored).
+      --input FILE      Read recorded results instead of querying, one
+                        per line: domain|resolver|status|ans1,ans2
+                        (status: OK, NODATA, NXDOMAIN, SERVFAIL, ERROR).
+                        For offline comparison / testing.
+  -h, --help            Show this help.
+      --version         Show version.
+
+Exit codes: 0 all agree, 1 mismatch/partial failure, 2 usage error
+or every query failed. TTL differences are ignored; answer values and
+response status are compared.
+
+Examples:
+  $PROG example.com
+  $PROG -t MX example.com gmail.com
+  $PROG -r 9.9.9.9 -r 94.140.14.14 --no-system example.com
+  $PROG --json example.com | jq '.[].agree'
+EOF
+}
+
+die_usage() {
+    printf '%s: %s\n' "$PROG" "$1" >&2
+    printf "Try '%s --help'.\n" "$PROG" >&2
+    exit 2
+}
+
+# ---- argument parsing ---------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+        -t|--type)
+            [[ $# -ge 2 ]] || die_usage "--type needs a value"
+            TYPE="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
+            shift 2 ;;
+        --type=*) TYPE="$(printf '%s' "${1#--type=}" | tr '[:lower:]' '[:upper:]')"; shift ;;
+        -r|--resolver)
+            [[ $# -ge 2 ]] || die_usage "--resolver needs a value"
+            IFS=',' read -r -a _parts <<< "$2"
+            CUSTOM_RESOLVERS+=("${_parts[@]}")
+            shift 2 ;;
+        --resolver=*)
+            IFS=',' read -r -a _parts <<< "${1#--resolver=}"
+            CUSTOM_RESOLVERS+=("${_parts[@]}")
+            shift ;;
+        --no-system) NO_SYSTEM=1; shift ;;
+        --timeout)
+            [[ $# -ge 2 ]] || die_usage "--timeout needs a value"
+            TIMEOUT="$2"; shift 2 ;;
+        --timeout=*) TIMEOUT="${1#--timeout=}"; shift ;;
+        --json) JSON=1; shift ;;
+        -q|--quiet) QUIET=1; shift ;;
+        --color) COLOR_MODE="always"; shift ;;
+        --no-color) COLOR_MODE="never"; shift ;;
+        --input)
+            [[ $# -ge 2 ]] || die_usage "--input needs a file"
+            INPUT_FILE="$2"; shift 2 ;;
+        --input=*) INPUT_FILE="${1#--input=}"; shift ;;
+        --) shift; while [[ $# -gt 0 ]]; do DOMAINS+=("$1"); shift; done ;;
+        -*) die_usage "unknown option: $1" ;;
+        *) DOMAINS+=("$1"); shift ;;
+    esac
+done
+
+[[ "$TYPE" =~ ^[A-Z][A-Z0-9]*$ ]] || die_usage "invalid record type: $TYPE"
+if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || (( TIMEOUT < 1 || TIMEOUT > 60 )); then
+    die_usage "--timeout must be an integer 1-60"
+fi
+
+if [[ -z "$INPUT_FILE" && ${#DOMAINS[@]} -eq 0 ]]; then
+    die_usage "no domain given"
+fi
+for d in "${DOMAINS[@]}"; do
+    [[ "$d" =~ ^[A-Za-z0-9_.*-]+$ && "$d" != *".."* && "$d" != -* ]] \
+        || die_usage "invalid domain: $d"
+done
+
+# ---- colors --------------------------------------------------------------
+
+USE_COLOR=0
+if [[ "$COLOR_MODE" == "always" ]]; then
+    USE_COLOR=1
+elif [[ "$COLOR_MODE" == "auto" && -t 1 && -z "${NO_COLOR:-}" ]]; then
+    USE_COLOR=1
+fi
+if (( USE_COLOR )); then
+    C_BOLD=$'\033[1m'; C_RED=$'\033[1;31m'; C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[1;33m'; C_DIM=$'\033[2m'; C_RESET=$'\033[0m'
+else
+    C_BOLD=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_DIM=""; C_RESET=""
+fi
+
+# ---- helpers -------------------------------------------------------------
+
+known_label() {
+    case "$1" in
+        1.1.1.1|1.0.0.1) printf 'Cloudflare' ;;
+        8.8.8.8|8.8.4.4) printf 'Google' ;;
+        9.9.9.9|149.112.112.112) printf 'Quad9' ;;
+        208.67.222.222|208.67.220.220) printf 'OpenDNS' ;;
+        94.140.14.14|94.140.15.15) printf 'AdGuard' ;;
+        *) printf '' ;;
+    esac
+}
+
+# Normalize one rdata value: squeeze whitespace, drop trailing dot(s) on
+# hostname-like tokens so "mail.example.com." == "mail.example.com".
+normalize_rdata() {
+    local v="$1"
+    v="$(printf '%s' "$v" | tr -s ' \t' ' ')"
+    v="${v# }"; v="${v% }"
+    v="${v%.}"
+    printf '%s' "$v"
+}
+
+add_result() { # domain resolver label status answers(US-joined) time error
+    R_DOMAIN+=("$1"); R_RESOLVER+=("$2"); R_LABEL+=("$3")
+    R_STATUS+=("$4"); R_ANSWERS+=("$5"); R_TIME+=("$6"); R_ERROR+=("$7")
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+# ---- querying ------------------------------------------------------------
+
+query_one() { # domain resolver("" = system) label
+    local domain="$1" resolver="$2" label="$3"
+    local -a cmd=(dig "+time=$TIMEOUT" +tries=1 +noall +answer +comments +stats)
+    [[ -n "$resolver" ]] && cmd+=("@$resolver")
+    cmd+=("$domain" "$TYPE")
+
+    local out rc
+    out="$("${cmd[@]}" 2>&1)"; rc=$?
+
+    local status="" qtime="" line
+    local -a answers=()
+    while IFS= read -r line; do
+        case "$line" in
+            *"status: "*)
+                status="${line##*status: }"; status="${status%%,*}"
+                ;;
+            ";; Query time: "*)
+                qtime="${line#;; Query time: }"; qtime="${qtime%% *}"
+                ;;
+            ";"*|"") ;;
+            *)
+                # name TTL class type rdata...
+                local _name _ttl _class _rtype rdata
+                read -r _name _ttl _class _rtype rdata <<< "$line"
+                [[ -n "${rdata:-}" ]] && answers+=("$(normalize_rdata "$rdata")")
+                ;;
+        esac
+    done <<< "$out"
+
+    local joined=""
+    if (( ${#answers[@]} > 0 )); then
+        local sorted
+        sorted="$(printf '%s\n' "${answers[@]}" | LC_ALL=C sort -u)"
+        joined="${sorted//$'\n'/$US}"
+    fi
+
+    local shown_resolver="${resolver:-system}"
+    if [[ -z "$status" ]]; then
+        local err
+        err="$(printf '%s\n' "$out" | grep -v '^$' | head -n 1)"
+        [[ -n "$err" ]] || err="dig failed (exit $rc)"
+        add_result "$domain" "$shown_resolver" "$label" "ERROR" "" "$qtime" "$err"
+    elif [[ "$status" == "NOERROR" && -z "$joined" ]]; then
+        add_result "$domain" "$shown_resolver" "$label" "NODATA" "" "$qtime" ""
+    elif [[ "$status" == "NOERROR" ]]; then
+        add_result "$domain" "$shown_resolver" "$label" "OK" "$joined" "$qtime" ""
+    else
+        add_result "$domain" "$shown_resolver" "$label" "$status" "$joined" "$qtime" ""
+    fi
+}
+
+load_input() {
+    [[ -r "$INPUT_FILE" ]] || die_usage "cannot read input file: $INPUT_FILE"
+    local line domain resolver status answers label joined
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$trimmed" || "$trimmed" == '#'* ]] && continue
+        IFS='|' read -r domain resolver status answers <<< "$line"
+        [[ -n "${domain:-}" && -n "${resolver:-}" && -n "${status:-}" ]] \
+            || die_usage "bad input line: $line"
+        label="$(known_label "$resolver")"
+        [[ "$resolver" == "system" ]] && label="system"
+        joined=""
+        if [[ -n "${answers:-}" ]]; then
+            local sorted
+            sorted="$(printf '%s' "$answers" | tr ',' '\n' | LC_ALL=C sort -u)"
+            joined="${sorted//$'\n'/$US}"
+        fi
+        add_result "$domain" "$resolver" "$label" "$status" "$joined" "" ""
+        # Domains come from the file unless given on the command line.
+        if (( ${#DOMAINS[@]} == 0 )); then
+            local seen=0 d
+            for d in "${INPUT_DOMAINS[@]}"; do [[ "$d" == "$domain" ]] && seen=1; done
+            (( seen )) || INPUT_DOMAINS+=("$domain")
+        fi
+    done < "$INPUT_FILE"
+    (( ${#R_DOMAIN[@]} > 0 )) || die_usage "no results in input file: $INPUT_FILE"
+}
+
+declare -a INPUT_DOMAINS=()
+
+if [[ -n "$INPUT_FILE" ]]; then
+    load_input
+    (( ${#DOMAINS[@]} == 0 )) && DOMAINS=("${INPUT_DOMAINS[@]}")
+else
+    command -v dig >/dev/null 2>&1 \
+        || { printf '%s: dig not found (install dnsutils / bind-utils)\n' "$PROG" >&2; exit 2; }
+
+    declare -a RESOLVER_SPECS=()
+    if (( ${#CUSTOM_RESOLVERS[@]} > 0 )); then
+        RESOLVER_SPECS=("${CUSTOM_RESOLVERS[@]}")
+    else
+        RESOLVER_SPECS=("1.1.1.1" "8.8.8.8")
+    fi
+
+    for domain in "${DOMAINS[@]}"; do
+        (( NO_SYSTEM )) || query_one "$domain" "" "system"
+        for spec in "${RESOLVER_SPECS[@]}"; do
+            label=""; resolver="$spec"
+            if [[ "$spec" == *=* ]]; then
+                label="${spec%%=*}"; resolver="${spec#*=}"
+            fi
+            [[ "$resolver" =~ ^[A-Za-z0-9.:-]+$ ]] \
+                || die_usage "invalid resolver: $spec"
+            [[ -n "$label" ]] || label="$(known_label "$resolver")"
+            query_one "$domain" "$resolver" "$label"
+        done
+    done
+fi
+
+# ---- comparison ----------------------------------------------------------
+# For each domain: the majority key is status + answer set. Rows whose key
+# differs from a strict majority are flagged DIFF; with no majority (e.g.
+# 1-1-1, or two resolvers disagreeing) every non-error row is flagged.
+# ERROR rows never count as agreement: any ERROR makes the domain
+# "not fully agreed" (partial failure).
+
+declare -a D_AGREE=()   # per domain: 1 agree, 0 disagree/partial
+declare -a ROW_DIFF=()  # per result row: 1 if flagged
+
+# Statuses that carry an actual answer (possibly empty). Anything else
+# (ERROR, SERVFAIL, REFUSED, ...) is a failed query, not an answer set.
+is_answer_status() {
+    case "$1" in OK|NODATA|NXDOMAIN) return 0 ;; *) return 1 ;; esac
+}
+
+total_failed=0
+for i in "${!R_DOMAIN[@]}"; do
+    ROW_DIFF[i]=0
+    is_answer_status "${R_STATUS[i]}" || total_failed=$((total_failed + 1))
+done
+
+for di in "${!DOMAINS[@]}"; do
+    domain="${DOMAINS[di]}"
+    declare -a idx=()
+    for i in "${!R_DOMAIN[@]}"; do
+        [[ "${R_DOMAIN[i]}" == "$domain" ]] && idx+=("$i")
+    done
+
+    # Count keys among non-error rows.
+    declare -A counts=()
+    local_errors=0
+    for i in "${idx[@]}"; do
+        if ! is_answer_status "${R_STATUS[i]}"; then
+            local_errors=$((local_errors + 1))
+        else
+            key="${R_STATUS[i]}|${R_ANSWERS[i]}"
+            counts["$key"]=$(( ${counts["$key"]:-0} + 1 ))
+        fi
+    done
+
+    best_key=""; best_count=0; tie=0
+    for k in "${!counts[@]}"; do
+        if (( counts["$k"] > best_count )); then
+            best_key="$k"; best_count=${counts["$k"]}; tie=0
+        elif (( counts["$k"] == best_count )); then
+            tie=1
+        fi
+    done
+
+    agree=1
+    (( local_errors > 0 )) && agree=0
+    if (( ${#counts[@]} > 1 )); then
+        agree=0
+        for i in "${idx[@]}"; do
+            is_answer_status "${R_STATUS[i]}" || continue
+            key="${R_STATUS[i]}|${R_ANSWERS[i]}"
+            if (( tie )) || [[ "$key" != "$best_key" ]]; then
+                ROW_DIFF[i]=1
+            fi
+        done
+    fi
+    D_AGREE[di]=$agree
+    unset counts
+done
+
+all_agree=1
+for a in "${D_AGREE[@]}"; do (( a )) || all_agree=0; done
+
+# ---- output --------------------------------------------------------------
+
+answers_display() { # US-joined -> "a, b, c" or "-"
+    local joined="$1"
+    [[ -n "$joined" ]] || { printf -- '-'; return; }
+    printf '%s' "${joined//$US/, }"
+}
+
+if (( JSON )); then
+    printf '['
+    first_domain=1
+    for di in "${!DOMAINS[@]}"; do
+        domain="${DOMAINS[di]}"
+        (( first_domain )) || printf ','
+        first_domain=0
+        agree_json=false; (( D_AGREE[di] )) && agree_json=true
+        printf '\n  {"domain": "%s", "type": "%s", "agree": %s, "results": [' \
+            "$(json_escape "$domain")" "$TYPE" "$agree_json"
+        first_row=1
+        for i in "${!R_DOMAIN[@]}"; do
+            [[ "${R_DOMAIN[i]}" == "$domain" ]] || continue
+            (( first_row )) || printf ','
+            first_row=0
+            printf '\n    {"resolver": "%s", "label": "%s", "status": "%s", "diff": %s, "answers": [' \
+                "$(json_escape "${R_RESOLVER[i]}")" \
+                "$(json_escape "${R_LABEL[i]}")" \
+                "$(json_escape "${R_STATUS[i]}")" \
+                "$([[ "${ROW_DIFF[i]}" == 1 ]] && printf 'true' || printf 'false')"
+            if [[ -n "${R_ANSWERS[i]}" ]]; then
+                first_ans=1
+                while IFS= read -r ans; do
+                    (( first_ans )) || printf ', '
+                    first_ans=0
+                    printf '"%s"' "$(json_escape "$ans")"
+                done <<< "${R_ANSWERS[i]//$US/$'\n'}"
+            fi
+            printf '], "query_time_ms": %s, "error": "%s"}' \
+                "$([[ "${R_TIME[i]}" =~ ^[0-9]+$ ]] && printf '%s' "${R_TIME[i]}" || printf 'null')" \
+                "$(json_escape "${R_ERROR[i]}")"
+        done
+        printf '\n  ]}'
+    done
+    printf '\n]\n'
+else
+    printed=0
+    for di in "${!DOMAINS[@]}"; do
+        domain="${DOMAINS[di]}"
+        if (( QUIET )) && (( D_AGREE[di] )); then
+            continue
+        fi
+        (( printed )) && printf '\n'
+        printed=1
+        if (( D_AGREE[di] )); then
+            verdict="${C_GREEN}AGREE${C_RESET}"
+        else
+            verdict="${C_RED}DISAGREE${C_RESET}"
+        fi
+        printf '%s%s %s%s  %s\n' "$C_BOLD" "$domain" "$TYPE" "$C_RESET" "$verdict"
+        printf '  %-24s %-10s %s\n' "RESOLVER" "STATUS" "ANSWERS"
+        for i in "${!R_DOMAIN[@]}"; do
+            [[ "${R_DOMAIN[i]}" == "$domain" ]] || continue
+            name="${R_RESOLVER[i]}"
+            [[ -n "${R_LABEL[i]}" && "${R_LABEL[i]}" != "${R_RESOLVER[i]}" ]] \
+                && name="${R_RESOLVER[i]} (${R_LABEL[i]})"
+            flag=""
+            if [[ "${ROW_DIFF[i]}" == 1 ]]; then
+                flag="  ${C_YELLOW}<- DIFF${C_RESET}"
+            fi
+            status_disp="${R_STATUS[i]}"
+            is_answer_status "${R_STATUS[i]}" || status_disp="${C_RED}${R_STATUS[i]}${C_RESET}"
+            printf '  %-24s %-10s %s%s\n' "$name" "$status_disp" \
+                "$(answers_display "${R_ANSWERS[i]}")" "$flag"
+            if [[ -n "${R_ERROR[i]}" ]]; then
+                printf '  %-24s %s%s%s\n' "" "$C_DIM" "${R_ERROR[i]}" "$C_RESET"
+            fi
+        done
+    done
+    if (( QUIET )) && (( all_agree )); then
+        printf '%s: all resolvers agree for %d domain(s)\n' "$PROG" "${#DOMAINS[@]}" >&2
+    fi
+fi
+
+# ---- exit code -----------------------------------------------------------
+
+if (( total_failed == ${#R_DOMAIN[@]} )); then
+    printf '%s: every query failed\n' "$PROG" >&2
+    exit 2
+fi
+(( all_agree )) && exit 0
+exit 1
